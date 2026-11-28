@@ -826,6 +826,11 @@ typedef struct NikonZ63State {
     unsigned n_wires;
     bool wires_parsed;
     struct Z63McuSpiLink *mcu_spi_link;   /* the bridges, when mcu-spi-peer= */
+    uint32_t mcu_f1r3_keepalive_s;  /* mcu-f1r3-keepalive=, 0 = off */
+    QEMUTimer *mcu_f1r3_timer;      /* the deadline for the synthetic 0x0A */
+    uint64_t mcu_f1r3_due_ns;       /* when a keepalive frame is next due */
+    uint64_t mcu_f1r3_frames;       /* frames fed so far */
+    uint64_t mcu_f1r3_skip;         /* attempts refused since the last feed */
     Z63Stm32 real_mcu;           /* the MCU itself, when mcu_image is set */
     bool real_mcu_built;
     bool storage_caps_stub;      /* SD capability words, declared values */
@@ -4053,6 +4058,7 @@ typedef struct Z63McuSpiLink {
     uint8_t frame[2][256];
     unsigned at;                    /* words of the current frame so far */
     GHashTable *kinds;              /* (dir, family, route, kind) -> count */
+    bool f1r3_seen;                 /* the real 0x0A frame has been seen */
 } Z63McuSpiLink;
 
 /* One exchange's two words. `tx` is what the MCU puts on the wire and `rx`
@@ -4061,6 +4067,9 @@ typedef struct Z63McuSpiLink {
 typedef struct Z63McuSpiXfer {
     uint16_t tx, rx;
 } Z63McuSpiXfer;
+
+/* mcu-f1r3-keepalive=: DECLARED, synthetic (see z63_mcu_f1r3_try). */
+static void z63_mcu_f1r3_try(NikonZ63State *s);
 
 static uint16_t z63_mcu_spi_shift(void *opaque, unsigned inst, uint16_t out)
 {
@@ -4087,6 +4096,13 @@ static void z63_mcu_link_frame(Z63McuSpiLink *l, unsigned dir)
 
     if (!f[0]) {
         return;
+    }
+    /* Remember the firmware's own family 1 route 3 kind 0x0A frame: the
+     * declared keepalive below starts only after it, because a synthetic
+     * frame that lands first takes the MCU's only RX window away from the
+     * boot exchange (measured: out/smoke60e never got past it). */
+    if (dir == 0 && f[0] == 0x01 && f[1] == 0x03 && f[8] == 0x0a) {
+        l->f1r3_seen = true;
     }
     for (unsigned i = 0; i < 0xff; i++) {
         sum += f[i];
@@ -4257,6 +4273,9 @@ static void z63_mcu_links_pump(void *opaque)
             z63_mcu_link_pump(&s->mcu_spi_link[i]);
         }
     }
+    /* The MCU arms its SPI1 only around a transfer, so this is the moment a
+     * keepalive frame can go out; the timer only marks the deadline. */
+    z63_mcu_f1r3_try(s);
 }
 
 /* "1:0+4:1" -> SPI1 on serial 0, SPI4 on serial 1. Pairs are separated by
@@ -4290,6 +4309,185 @@ static void z63_mcu_spi_peer_setup(NikonZ63State *s, const char *spec)
         error_report("Z63_MCU_LINK: SPI%u <-> serial instance %u "
                      "(declared, see mcu-spi-peer=)", spi, sio);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/*
+ * mcu-f1r3-keepalive=<seconds>: DECLARED, synthetic. Feed the body MCU one
+ * family 1 route 3 kind 0x0A link frame every <seconds> while the SPI1
+ * bridge is up and the EXPEED has nothing of its own waiting to go out.
+ *
+ * Why: the A53 firmware builds and sends this frame from exactly one site
+ * (0x40CE0F5C -> send API 0x40C8FF78) and only once per boot. The MCU
+ * arms an eight-second (0x0A tick) countdown when that exchange completes
+ * and resets the SoC through AIRCR.SYSRESETREQ when the countdown expires,
+ * which is the guest-reset this project has been chasing. This option puts
+ * the same frame on the same wire periodically, from the model side, so
+ * the countdown is re-armed; nothing on the A53 side is modified.
+ *
+ * The frame is the one the A53's own link layer builds (frame buffer
+ * 0x0A02FB1050: 8-byte header copied from the message descriptor, body
+ * from +8, [0xfc] count, [0xfd] index, [0xff] = ~sum of [0..0xfe]). Its
+ * bytes are the ones the frame log shows for the real frame ("family 1
+ * route 3 kind 10 len 8 ... 0a 00 00 00 01 0a 0a 01"); the header bytes
+ * [4..7] never appear in that log and are declared zero.
+ *
+ * When matters as much as what: the MCU enables its own SPI1 only around a
+ * transfer, and its RX DMA stream is only armed while it is waiting for a
+ * frame. A tick on a fixed phase therefore usually lands on a switched-off
+ * part (measured: 60 s with keepalive=5 produced no frame at all). So the
+ * timer only moves a deadline, and the attempt happens on the link's own
+ * kick path, where the MCU has just armed a *fresh* RX window. Feeding also
+ * waits until the firmware's own 0x0A has gone out: a synthetic frame that
+ * lands first takes the MCU's only RX window away from the boot exchange and
+ * the guest never reaches the UI (measured, out/smoke60e). Every fed frame
+ * prints one [SYNTH] line, and synthetic frames never enter the
+ * Z63_MCU_FRAME accounting.
+ */
+#define Z63_F1R3_FRAME_BYTES 256
+#define Z63_F1R3_FRAME_WORDS 128
+
+static void z63_mcu_f1r3_build(uint8_t *f)
+{
+    static const uint8_t body[8] = { 0x0a, 0x00, 0x00, 0x00,
+                                     0x01, 0x0a, 0x0a, 0x01 };
+    unsigned sum = 0;
+
+    memset(f, 0, Z63_F1R3_FRAME_BYTES);
+    f[0] = 0x01;                        /* family 1 */
+    f[1] = 0x03;                        /* route 3 */
+    f[2] = sizeof(body);                /* body length, little endian */
+    memcpy(f + 8, body, sizeof(body));  /* the body starts at +8 */
+    f[0xfc] = 1;                        /* count */
+    f[0xfd] = 1;                        /* index */
+    for (unsigned i = 0; i < 0xff; i++) {
+        sum += f[i];
+    }
+    f[0xff] = (uint8_t)~sum;
+}
+
+/* Put one frame into the MCU's SPI1 receive stream. The board's own bridge
+ * delivers received words the same way (z63_mcu_link_pump -> dma_rx), so
+ * this is the model's existing reception path, not a new one: 256 bytes,
+ * 8-bit items, low byte first (SPI1 is LSBFIRST and its DMA stream is sized
+ * for 256 byte-items). The serial instance is deliberately not used: the
+ * firmware switches it off once its boot exchange is done (measured: serial
+ * active=0 for every attempt after ~20 s while SPI1 sat armed for a frame),
+ * so going through it would never move a word. Returns how many words the
+ * MCU took.
+ */
+static unsigned z63_mcu_f1r3_feed(Z63McuSpiLink *l, const uint8_t *f)
+{
+    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;      /* DR */
+    unsigned taken = 0;
+
+    for (unsigned i = 0; i < Z63_F1R3_FRAME_WORDS; i++) {
+        uint16_t w = f[2 * i] | f[2 * i + 1] << 8;
+        unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, false);
+
+        if (!items) {
+            break;
+        }
+        if (items == 1) {
+            z63_stm32_dma_rx(l->mcu, par, w & 0xff);
+            z63_stm32_dma_rx(l->mcu, par, w >> 8);
+        } else {
+            z63_stm32_dma_rx(l->mcu, par, w);
+        }
+        taken++;
+    }
+    return taken;
+}
+
+static void z63_mcu_f1r3_skip(NikonZ63State *s, Z63McuSpiLink *l, unsigned why)
+{
+    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;
+
+    s->mcu_f1r3_skip++;
+    if (s->mcu_f1r3_skip % 6) {
+        return;
+    }
+    error_report("[SYNTH] mcu-f1r3-keepalive: %" PRIu64 " attempts without a "
+                 "feed (last why=%u: 3=EXPEED busy, 4=no fresh MCU RX "
+                 "window); SPI1 SPE=%d, serial active=%d, EXPEED queued=%u, "
+                 "MCU RX item width=%u, items left=%u",
+                 s->mcu_f1r3_skip, why,
+                 !!(l->mcu->spi[l->spi_inst].r[0] & 0x40),
+                 l->sio->pio[l->sio_inst].active,
+                 l->sio->pio[l->sio_inst].tx_queued,
+                 z63_stm32_dma_item_bytes(l->mcu, par, false),
+                 z63_stm32_dma_left(l->mcu, par, false));
+}
+
+/* One attempt. The deadline (mcu_f1r3_due_ns) only moves when a frame is
+ * actually fed, so a refused attempt is retried by the next kick instead of
+ * waiting out another whole interval. */
+static void z63_mcu_f1r3_try(NikonZ63State *s)
+{
+    Z63McuSpiLink *l = s->mcu_spi_link ? &s->mcu_spi_link[0] : NULL;
+    uint32_t par, left;
+    unsigned width;
+
+    if (!s->mcu_f1r3_keepalive_s || !l || !l->sio || l->pumping) {
+        return;
+    }
+    if (!l->f1r3_seen) {
+        return;                     /* the firmware's own exchange comes first */
+    }
+    if (!s->mcu_f1r3_due_ns) {
+        s->mcu_f1r3_due_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             (uint64_t)s->mcu_f1r3_keepalive_s *
+                             (NANOSECONDS_PER_SECOND / 2);
+        return;
+    }
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->mcu_f1r3_due_ns) {
+        return;
+    }
+    par = z63_stm32_spi_base[l->spi_inst] + 0x0c;
+    width = z63_stm32_dma_item_bytes(l->mcu, par, false);
+    left = z63_stm32_dma_left(l->mcu, par, false);
+    if (l->sio->pio[l->sio_inst].tx_queued) {
+        z63_mcu_f1r3_skip(s, l, 3);
+        return;
+    }
+    if (!width || left != Z63_F1R3_FRAME_BYTES / width) {
+        z63_mcu_f1r3_skip(s, l, 4);
+        return;
+    }
+    {
+        uint8_t f[Z63_F1R3_FRAME_BYTES];
+        unsigned taken;
+
+        z63_mcu_f1r3_build(f);
+        taken = z63_mcu_f1r3_feed(l, f);
+        s->mcu_f1r3_frames++;
+        s->mcu_f1r3_skip = 0;
+        s->mcu_f1r3_due_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             (uint64_t)s->mcu_f1r3_keepalive_s *
+                             (NANOSECONDS_PER_SECOND / 2);
+        error_report("[SYNTH] mcu-f1r3-keepalive #%" PRIu64 ": fed family 1 "
+                     "route 3 kind 0x0A frame, %u/%u words taken (SPI1 SPE=%d, "
+                     "t=%.3f s, every %u s); DECLARED, device_model=synthetic",
+                     s->mcu_f1r3_frames, taken, Z63_F1R3_FRAME_WORDS,
+                     !!(l->mcu->spi[l->spi_inst].r[0] & 0x40),
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                     s->mcu_f1r3_keepalive_s);
+    }
+}
+
+/* The timer is only the deadline keeper: it never moves the deadline itself,
+ * it just makes sure a due frame is attempted even if the link is quiet. */
+static void z63_mcu_f1r3_keepalive_tick(void *opaque)
+{
+    NikonZ63State *s = opaque;
+
+    if (!s->mcu_f1r3_keepalive_s) {
+        return;
+    }
+    z63_mcu_f1r3_try(s);
+    timer_mod(s->mcu_f1r3_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (NANOSECONDS_PER_SECOND / 4));
 }
 
 static void z63_init(MachineState *machine)
@@ -4798,6 +4996,21 @@ static void z63_init(MachineState *machine)
             s->mcu_spi_link = g_new0(struct Z63McuSpiLink, Z63_STM32_SPI_N);
             z63_mcu_spi_peer_setup(s, s->mcu_spi_peer);
         }
+        if (s->mcu_f1r3_keepalive_s && s->mcu_spi_link) {
+            s->mcu_f1r3_timer =
+                timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                             z63_mcu_f1r3_keepalive_tick, s);
+            s->mcu_f1r3_due_ns = 0;   /* set once the real 0x0A has gone out */
+            timer_mod(s->mcu_f1r3_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (uint64_t)s->mcu_f1r3_keepalive_s *
+                      NANOSECONDS_PER_SECOND);
+            error_report("Z63_MCU_F1R3: mcu-f1r3-keepalive=%u s (DECLARED, "
+                         "device_model=synthetic): the model feeds a family 1 "
+                         "route 3 kind 0x0A frame on SPI1 every %u s, at the "
+                         "first moment the MCU is waiting for one",
+                         s->mcu_f1r3_keepalive_s, s->mcu_f1r3_keepalive_s);
+        }
         /* The wires' other half: an MCU output pin changing level is an
          * edge into the EXPEED's EXT_INT block, which is what wakes that
          * side's tasks (z63_wires_pin_out). A wire that only moved the
@@ -5201,6 +5414,7 @@ static void z63_machine_instance_init(Object *obj)
     s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7"
                             "+F4=a3:12+D7=a3:7");
     s->mcu_spi_peer = g_strdup("1:0+4:1");    /* see Z63McuSpiLink */
+    s->mcu_f1r3_keepalive_s = 0;                /* mcu-f1r3-keepalive= */
     /* The battery's data line idles high (a pulled-up single-wire bus).
      * The MCU's fuel-gauge task (sub_80266A0, event 0x2000 -> sub_80258E8)
      * polls PD13 (pin descriptor at 0x2001A878) every ~10 ms and talks to
@@ -5841,6 +6055,31 @@ static void z63_prop_set_mcu_image(Object *obj, const char *value, Error **errp)
     s->mcu_image = g_strdup(value);
 }
 
+static void z63_prop_get_f1r3_keepalive(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value = NIKON_Z63(obj)->mcu_f1r3_keepalive_s;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void z63_prop_set_f1r3_keepalive(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value > 60) {
+        error_setg(errp, "mcu-f1r3-keepalive: %u is not in 0..60 s", value);
+        return;
+    }
+    NIKON_Z63(obj)->mcu_f1r3_keepalive_s = value;
+}
+
 static char *z63_prop_get_mcu_spi_peer(Object *obj, Error **errp)
 {
     NikonZ63State *s = NIKON_Z63(obj);
@@ -6245,6 +6484,18 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
         "both firmwares' frame checks agree with; every frame both ways is "
         "logged. Empty bridges nothing. See nikon-z63-stm32.h and "
         "nikon-z63-sio.h.");
+    object_class_property_add(oc, "mcu-f1r3-keepalive", "uint32",
+                              z63_prop_get_f1r3_keepalive,
+                              z63_prop_set_f1r3_keepalive, NULL, NULL);
+    object_class_property_set_description(oc, "mcu-f1r3-keepalive",
+        "Feed the body MCU a synthetic family 1 route 3 kind 0x0A link frame "
+        "every N seconds, at the first moment the MCU is waiting for a fresh "
+        "RX frame; default 0 (off). DECLARED and synthetic: the A53 sends "
+        "that frame once per boot, and the MCU's ~8.3 s countdown then "
+        "expires and resets the SoC. Its bytes are the ones the frame log "
+        "shows for the real frame; header bytes [4..7] are declared zero. "
+        "Every fed frame logs one [SYNTH] line and stays out of the "
+        "Z63_MCU_FRAME accounting. See Z63McuSpiLink above.");
     object_class_property_add_str(oc, "mcu-pins", z63_prop_get_mcu_pins,
                                   z63_prop_set_mcu_pins);
     object_class_property_set_description(oc, "mcu-pins",

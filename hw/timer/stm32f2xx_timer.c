@@ -179,6 +179,32 @@ static void stm32f2xx_timer_cc_sync(STM32F2XXTimerState *s, int64_t now)
     }
 }
 
+#define Z63_TIM10_DEFAULT_CC_MIN_NS 1000000
+
+static int64_t stm32f2xx_timer_cc_min_ns(STM32F2XXTimerState *s)
+{
+    static int64_t global_min_ns = -1;
+    static int64_t tim10_min_ns = -1;
+
+    if (global_min_ns < 0) {
+        const char *env = getenv("Z63_TIM_CC_MIN_NS");
+        long long v = env && *env ? strtoll(env, NULL, 0) : 0;
+        global_min_ns = v >= STM32F2XX_CC_MIN_NS ? (int64_t)v
+                                                 : STM32F2XX_CC_MIN_NS;
+    }
+    if (tim10_min_ns < 0) {
+        const char *env = getenv("Z63_TIM10_CC_MIN_NS");
+        long long v = env && *env ? strtoll(env, NULL, 0) : 0;
+        tim10_min_ns = v >= STM32F2XX_CC_MIN_NS ? (int64_t)v
+                                                : Z63_TIM10_DEFAULT_CC_MIN_NS;
+    }
+    g_autofree char *path = object_get_canonical_path(OBJECT(s));
+    if (path && g_str_has_suffix(path, "/z63-mcu-tim10")) {
+        return tim10_min_ns;
+    }
+    return global_min_ns;
+}
+
 static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
 {
     int64_t now_t;
@@ -198,8 +224,9 @@ static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
     }
     if (best) {
         int64_t at = stm32f2xx_ticks_to_ns(s, now_t + best);
+        int64_t min_ns = stm32f2xx_timer_cc_min_ns(s);
 
-        if (at - s->cc_seen_ns < STM32F2XX_CC_MIN_NS) {
+        if (at - s->cc_seen_ns < min_ns) {
             if (!s->cc_min_named) {
                 g_autofree char *path = object_get_canonical_path(OBJECT(s));
 
@@ -207,13 +234,13 @@ static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
                 warn_report("%s: compare match due in %" PRId64 " ns "
                             "(ARR %u PSC %u CCR %u/%u/%u/%u DIER 0x%x CCMR "
                             "0x%x/0x%x, %" PRIu64 " Hz); interrupts held to "
-                            "one per %d ns from here on",
+                            "one per %" PRId64 " ns from here on",
                             path, at - s->cc_seen_ns, s->tim_arr, s->tim_psc,
                             s->tim_ccr1, s->tim_ccr2, s->tim_ccr3, s->tim_ccr4,
                             s->tim_dier, s->tim_ccmr1, s->tim_ccmr2,
-                            s->freq_hz, STM32F2XX_CC_MIN_NS);
+                            s->freq_hz, min_ns);
             }
-            at = s->cc_seen_ns + STM32F2XX_CC_MIN_NS;
+            at = s->cc_seen_ns + min_ns;
         }
         timer_mod(s->cc_timer, at);
     }

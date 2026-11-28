@@ -22689,11 +22689,9 @@ static void z63_z9lab_150c_frame_end(Z63Z9Boundary *b)
     uint32_t live = s->engine150c_active & ~s->engine150c_stop_requested;
     uint32_t bits = ((live & 2) ? 0x20000000 : 0) |
                     ((live & 0x10000) ? 0x40000000 : 0);
-    bool combined = s->raw_pipeline_model && s->engine1543_active[0] &&
-                    s->engine151_active[1] && s->engine1518[2].config[0x30 / 4];
 
     bits &= s->engine_150c_init[0x20c / 4] & ~s->raw_primary_pending;
-    if (!b->frame_end || combined || !bits) {
+    if (!b->frame_end || !bits) {
         return;
     }
     s->raw_primary_pending |= bits;
