@@ -7202,7 +7202,10 @@ static void video_raw_decoder_irq_update(NikonZ9State *s);
 static bool primary_d980_finite_input_owned(NikonZ9State *s)
 {
     return !video_raw_descriptor(s) && s->primary_d980_live_single_model && s->primary_d980_single_model &&
-           (s->engine150c_active & 0x4000);
+           ((s->engine150c_active & 0x4000) ||
+            (s->z63_still && !s->z63_still_window_consumed &&
+             (s->primary_d980_prepared || s->primary_d980_single_armed ||
+              (s->event_control_1508[3] & 0x200))));
 }
 
 #include "nikon-expeed-programmed-clock.h"
@@ -11317,6 +11320,10 @@ static bool primary_bounded_reset_write(NikonZ9State *s, hwaddr addr,
         s->raw_source_cancelled += !!s->raw_source_pending;
         s->raw_source_pending = 0;
         s->primary_reset_stage = 2;
+        if (s->z63_still && (s->event_control_1508[0] & 1)) {
+            s->event_control_1508[0] &= ~1u;
+            event_timing_update(s);
+        }
         engine150c_stop_irq_update(s);
     } else if (s->primary_reset_stage == 2 && addr == 0x150c0004) {
         s->primary_reset_stage = 3;
@@ -20320,6 +20327,7 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
             if (group == 3 && s->z63_still) {
                 if (!(prev_g3 & 0x200) && (s->event_control_1508[3] & 0x200)) {
                     s->z63_still_window_consumed = false;
+                    s->event_control_1508[0] &= ~1u;
                 }
                 if (!s->z63_still_window_consumed && s->primary_d980_prepared &&
                     (s->event_control_1508[3] & 0x201) == 0x201) {
