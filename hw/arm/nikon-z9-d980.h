@@ -190,8 +190,10 @@ static void primary_d980_single_cancel(NikonZ9State *s)
     s->primary_capture_deferred = false;
     s->primary_d980_prepare_cancelled += s->primary_d980_prepared;
     s->primary_d980_prepared = false;
+    s->z63_still_source200_seen = false;
     s->primary_d980_single_cancelled += s->primary_d980_single_armed;
     s->primary_d980_single_armed = false;
+    s->primary_d980_single_source200_latched = false;
     if (s->primary_d980_single_timer) { timer_del(s->primary_d980_single_timer); }
 }
 
@@ -210,9 +212,13 @@ static void primary_d980_single_tick(void *opaque)
      * input pacing are hypotheses, not physical exposure/readout timing.
      * A later mode0 may release preparation; only actual stop/reset cancels
      * this separate input. Never fabricate a front/status result. */
-    if ((s->event_control_1508[3] & 0x201) == 0x201 &&
+    bool source_ready = (s->event_control_1508[3] & 0x201) == 0x201 ||
+        (s->z63_still && s->primary_d980_single_source200_latched &&
+         (s->event_control_1508[3] & 1));
+    if (source_ready &&
         primary_d980_receive(s, true)) {
         s->primary_d980_single_armed = false;
+        s->primary_d980_single_source200_latched = false;
         s->primary_d980_single_epoch = s->primary_d980_input_epoch;
         s->primary_d980_single_frames++;
         if (s->z63_still) {
@@ -280,6 +286,11 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
             !s->primary_d980_prepared && !s->primary_d980_single_armed) {
             s->primary_d980_prepared = true;
             s->primary_d980_prepare_requests++;
+        }
+        if (s->z63_still && s->primary_d980_prepared &&
+            (s->event_control_1508[3] & 0x201) == 0x201 &&
+            !s->z63_still_window_consumed) {
+            s->z63_still_source200_seen = true;
         }
         return;
     }
