@@ -293,8 +293,8 @@ typedef struct Z63ImagePlacement {
 
 static const Z63ImagePlacement z63_image_in_dram[] = {
     { 0x40200000ULL, 0x00a00000ULL, 0xa15c00000ULL },
-    { 0x40c00000ULL, 0x00c00000ULL, 0xa16600000ULL },
-    { 0x40168000ULL, 0x0002d000ULL, 0xa17200000ULL },
+    { 0x40c00000ULL, 0x00a00000ULL, 0xa16600000ULL },
+    { 0x40168000ULL, 0x00026000ULL, 0xa17000000ULL },
 };
 #define Z63_IMAGE_ENTRY      Z63_IMAGE_LOAD_BASE
 #define Z63_BOOT_HEADER      Z63_IMAGE_WINDOW_BASE
@@ -451,7 +451,7 @@ static const hwaddr z63_dspmem_more[] = {
 
 /* TOP block: identity word at offset 0, configuration words above it. */
 #define Z63_TOP_BASE        0x0D150000ULL
-#define Z63_TOP_SIZE        0x250
+#define Z63_TOP_SIZE        0x400
 
 /* Clock/power configuration bank (CGN in the Linux DTB). */
 #define Z63_CGN_BASE        0x0D152000ULL
@@ -802,6 +802,8 @@ typedef struct NikonZ63State {
     uint32_t upk[Z63_UPK_SIZE / 4];
 
     Z63StorageState storage;   /* SD host band, 0x17820000 */
+    MemoryRegion z52_sd2_region; /* Z5 II second SD slot band 0x17b00000..0x17ba0000 */
+    MemoryRegion z52_sd2_phy;    /* Z5 II second SD PHY 0x1a800000..0x1a810000 */
     Z63Display display;
     Z63Scanout scanout;
     MemoryRegion work_sram;
@@ -2359,17 +2361,10 @@ static const MemoryRegionOps z63_gpio_ops = {
 
 static bool z63_top_is_config(hwaddr addr)
 {
-    switch (addr) {
-    case 0x004: /* mode selector written with 8 by the TOP init loop */
-    case 0x008: /* 3-bit selector written by 0x40c2eb6c */
-    case 0x180: case 0x184: case 0x188: /* pin/display clock setup */
-    case 0x208: case 0x20c: case 0x210: case 0x214:
-    case 0x21c: case 0x220: case 0x224:
-    case 0x234: case 0x23c: case 0x240: case 0x248:
+    if (addr == 0x004 || addr == 0x008) {
         return true;
-    default:
-        return false;
     }
+    return addr >= 0x100 && addr < Z63_TOP_SIZE;
 }
 
 static uint64_t z63_top_read(void *opaque, hwaddr addr, unsigned size)
@@ -2925,6 +2920,13 @@ static uint64_t z63_win_read(void *opaque, hwaddr addr, unsigned size)
     if (size != 4 || (addr & 3) || addr >= w->size) {
         z63_stop_read(w->name, w->base + addr, size);
         return 0;
+    }
+    /* Z5 II GENADC channels 0..3 (0x0e002010..0x0e00201c): 0 maps to +127C
+     * in Z5 II's thermistor LUT (0x4166d920), causing instant overheat shutdown.
+     * Mid-scale 0x200 (512) maps to +24.9C room temperature. */
+    if (w->base + addr >= 0x0e002010ULL && w->base + addr <= 0x0e00201cULL &&
+        w->words[addr / 4] == 0) {
+        return 0x200;
     }
     return w->words[addr / 4];
 }
@@ -4732,6 +4734,10 @@ static void z63_init(MachineState *machine)
     memory_region_init_io(&s->top, OBJECT(machine), &z63_top_ops, s,
                           "z63-top", Z63_TOP_SIZE);
     memory_region_add_subregion(sysmem, Z63_TOP_BASE, &s->top);
+    memory_region_init_ram(&s->z52_sd2_region, NULL, "z52-sd2", 0xa0000, &error_fatal);
+    memory_region_add_subregion(sysmem, 0x17b00000ULL, &s->z52_sd2_region);
+    memory_region_init_ram(&s->z52_sd2_phy, NULL, "z52-sd2-phy", 0x400000, &error_fatal);
+    memory_region_add_subregion(sysmem, 0x1a800000ULL, &s->z52_sd2_phy);
 
     /* Clock/power configuration bank (see z63_cgn_write). */
     memory_region_init_io(&s->cgn, OBJECT(machine), &z63_cgn_ops, s,

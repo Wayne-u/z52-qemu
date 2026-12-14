@@ -230,7 +230,7 @@ static const uint16_t z63_sensorif_dev190_bank1_offsets[] = {
  * enable is +0x50), and +0x60, by sub_40C2B5D4 (0x40c2b5ec). Storage.
  */
 static const uint16_t z63_sensorif_dev18e_ack_offsets[] = {
-    0x0054, 0x0060,
+    0x004c, 0x0054, 0x0058, 0x005c, 0x0060,
 };
 
 /*

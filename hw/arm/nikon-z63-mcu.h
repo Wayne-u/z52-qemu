@@ -56,7 +56,7 @@
  * re-read against. None is recovered MCU data.
  *
  *   version        family 1 kind 1 (28 bytes: request version at [1], the
- *                  EXPEED's own version "02.00.i1" at [4], body "Z6_3" at
+ *                  EXPEED's own version "02.00.i1" at [4], body "Z5_2" at
  *                  [0x10], a byte at [0x18]) is answered at once with kind
  *                  2 on route 1: [1] the request version, [4..0xd] the MCU
  *                  firmware's version, [0x10..0x17] its body ID, and for
@@ -66,8 +66,8 @@
  *                  (runtime/ex-boot-evidence/ex-boot-findings.md:
  *                  "03.00.00", "Z 8"); the two strings here are this
  *                  body's, read from the package's MCU image
- *                  ex2010_0200a0.bi (file 0x56b04: "Z6_3", 0x56b0c:
- *                  "02.00.a0"), and the EXPEED's decoder sub_4100CE80 reads
+ *                  ex2010_0200a0.bi (file 0x56b04: "Z5_2", 0x56b0c:
+ *                  "01.00.00"), and the EXPEED's decoder sub_4100CE80 reads
  *                  exactly those fields (10 bytes from [4], four u16s from
  *                  [0x10], [0x18] for version 2) into message 10. The Z 8
  *                  notes put this before BootInfo, so the power status
@@ -160,7 +160,7 @@
 #define Z63_MCU_INST_TX     0       /* EXPEED -> MCU */
 #define Z63_MCU_INST_RX     1       /* MCU -> EXPEED */
 #define Z63_MCU_WORD_NS     2000    /* per clocking step, a choice */
-#define Z63_MCU_STEP_NS     50000   /* handshake edges, a choice */
+#define Z63_MCU_STEP_NS     2000000 /* handshake edges (2 ms for Z5 II RX re-arm) */
 #define Z63_MCU_LOG_FRAMES  400
 #define Z63_MCU_SETTLE_NS   (3 * NANOSECONDS_PER_SECOND) /* a choice */
 
@@ -487,8 +487,8 @@ static void z63_mcu_request(Z63Mcu *m, const uint8_t *f)
         return;                     /* not the last part of a request */
     }
     if (family == 1 && kind == 1) {
-        static const uint8_t ex_version[10] = "02.00.a0";
-        static const uint8_t ex_body[8] = "Z6_3";
+        static const uint8_t ex_version[10] = "01.00.00";
+        static const uint8_t ex_body[8] = "Z5_2";
         uint8_t v[28] = { 2 };
         unsigned ver = f[9] <= 2 ? f[9] : 0;
 
@@ -523,6 +523,18 @@ static void z63_mcu_request(Z63Mcu *m, const uint8_t *f)
     } else if (family == 1 && kind == 4) {
         body[0] = 5;
         z63_mcu_send(m, 1, route, body, 5);
+    } else if (family == 1 && kind == 32 && len >= 6) {
+        body[0] = 33;
+        body[4] = f[12];
+        body[5] = f[13];
+        z63_mcu_send(m, 1, route, body, 6);
+    } else if (family == 13 && kind == 5) {
+        body[0] = 0x85;
+        body[9] = 0x02;
+        z63_mcu_send(m, 13, route, body, 16);
+    } else if (family == 17 && kind == 3) {
+        body[0] = 4;
+        z63_mcu_send(m, 17, route, body, 8);
     } else if (family == 10 && (kind & 1) && kind < 0x0f) {
         body[0] = kind + 1;
         z63_mcu_send(m, 10, route, body, 8);
@@ -609,6 +621,16 @@ static void z63_mcu_step(void *opaque)
         m->out_busy = true;
         m->rx_ready = true;
         z63_mcu_lines(m);
+        timer_mod(m->step_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000000ULL);
+    } else if (m->out_busy && m->out_pos == 0 && m->in_pos == 0) {
+        /* EXPEED missed the EXT_INT_3 rising edge while re-arming; re-pulse. */
+        m->rx_ready = false;
+        z63_mcu_lines(m);
+        m->rx_ready = true;
+        z63_mcu_lines(m);
+        timer_mod(m->step_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000000ULL);
     }
 }
 

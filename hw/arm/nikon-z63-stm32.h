@@ -190,7 +190,7 @@ struct Z63Stm32 {
         bool clock;
         int64_t clock_base_s;           /* seconds since 2000 at epoch */
         int64_t clock_epoch_ns;
-    } i2c_dev[5];
+    } i2c_dev[6];
 
     struct Z63Stm32I2c {
         Z63Stm32 *mcu;
@@ -1180,9 +1180,9 @@ static void z63_stm32_i2c_irq(Z63Stm32I2c *c)
  */
 typedef struct Z63Stm32I2cDev Z63Stm32I2cDev;
 
-static const struct { uint8_t bus, addr; } z63_stm32_i2c_dev_at[5] = {
-    { 0, 0x32 }, { 0, 0x61 }, { 0, 0x69 },      /* I2C1 */
-    { 3, 0x22 }, { 3, 0x23 },                   /* FMPI2C1 */
+static const struct { uint8_t bus, addr; } z63_stm32_i2c_dev_at[6] = {
+    { 0, 0x18 }, { 0, 0x32 }, { 0, 0x61 }, { 0, 0x69 }, /* I2C1 (0x18: Z5 II temp) */
+    { 3, 0x22 }, { 3, 0x23 },                           /* FMPI2C1 */
 };
 
 /*

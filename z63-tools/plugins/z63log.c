@@ -52,10 +52,9 @@ typedef struct Hook {
 } Hook;
 
 static const Hook hooks[] = {
-    { 0x40c06924, ARCH_A53, "log" },     /* sub_40C06924 */
-    { 0x401842f8, ARCH_A53, "syslog" },  /* syslog_wri_log */
-    { 0x080214c0, ARCH_M4,  "mcu" },     /* sub_80214C0 */
-    { 0x40eb1414, ARCH_A53, "error" },   /* sub_40EB1414: camera error */
+    { 0x40c069b0, ARCH_A53, "log" },     /* Z5 II sub_40C069B0 */
+    { 0x40c06cfc, ARCH_A53, "log" },     /* Z5 II sub_40C06CFC */
+    { 0x40e9e8c0, ARCH_A53, "error" },   /* Z5 II sub_40E9E8C0: camera error */
 };
 
 #define MAX_VCPUS 16
