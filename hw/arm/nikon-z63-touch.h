@@ -115,6 +115,9 @@ typedef struct Z63Touch {
     QemuInputHandlerState *input;
     bool mt_down[Z63_TOUCH_FINGERS];
     uint16_t mt_x[Z63_TOUCH_FINGERS], mt_y[Z63_TOUCH_FINGERS];
+    /* QEMU mouse/pointer fallback (left button + absolute position) */
+    bool ptr_down;
+    uint16_t ptr_x, ptr_y;
 } Z63Touch;
 
 static bool z63_touch_scanning(Z63Touch *t)
@@ -292,7 +295,27 @@ static void z63_touch_input_event(DeviceState *dev, QemuConsole *src,
     Z63Touch *t = z63_touch_input_owner;
     InputMultiTouchEvent *mtt;
 
-    if (!t || evt->type != INPUT_EVENT_KIND_MTT) {
+    if (!t) {
+        return;
+    }
+    if (evt->type == INPUT_EVENT_KIND_BTN) {
+        if (evt->u.btn.data->button == INPUT_BUTTON_LEFT) {
+            t->ptr_down = evt->u.btn.data->down;
+        }
+        return;
+    }
+    if (evt->type == INPUT_EVENT_KIND_ABS) {
+        InputMoveEvent *move = evt->u.abs.data;
+        if (move->axis == INPUT_AXIS_X) {
+            t->ptr_x = qemu_input_scale_axis(move->value,
+                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, Z63_TOUCH_WIDTH);
+        } else if (move->axis == INPUT_AXIS_Y) {
+            t->ptr_y = qemu_input_scale_axis(move->value,
+                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, Z63_TOUCH_HEIGHT);
+        }
+        return;
+    }
+    if (evt->type != INPUT_EVENT_KIND_MTT) {
         return;
     }
     mtt = evt->u.mtt.data;
@@ -338,12 +361,17 @@ static void z63_touch_input_sync(DeviceState *dev)
             n++;
         }
     }
+    if (n == 0 && t->ptr_down) {
+        x[0] = t->ptr_x;
+        y[0] = t->ptr_y;
+        n = 1;
+    }
     z63_touch_apply(t, n, x, y);
 }
 
 static const QemuInputHandler z63_touch_input = {
     .name  = "Nikon Z 6III touch panel",
-    .mask  = INPUT_EVENT_MASK_MTT,
+    .mask  = INPUT_EVENT_MASK_MTT | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
     .event = z63_touch_input_event,
     .sync  = z63_touch_input_sync,
 };

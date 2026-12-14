@@ -1258,7 +1258,8 @@ static void z63_create_dma(NikonZ63State *s)
  * unmodelled word reads 0 into the dump. The tripwire stays armed for
  * every other instruction. One line per region the dump enters.
  */
-#define Z63_RAMDMP_LOAD_PC 0x40c07914ULL
+#define Z63_RAMDMP_LOAD_PC      0x40c07914ULL
+#define Z52_RAMDMP_LOAD_PC      0x40c07cb4ULL
 
 static bool z63_ramdmp_load(const char *block, hwaddr addr)
 {
@@ -1266,7 +1267,8 @@ static bool z63_ramdmp_load(const char *block, hwaddr addr)
     static hwaddr last;
     ARMCPU *cpu = ARM_CPU(current_cpu);
 
-    if (!cpu || cpu->env.pc != Z63_RAMDMP_LOAD_PC) {
+    if (!cpu || (cpu->env.pc != Z63_RAMDMP_LOAD_PC &&
+                 cpu->env.pc != Z52_RAMDMP_LOAD_PC)) {
         return false;
     }
     if (block != last_block || addr < last || addr - last >= 0x1000) {
@@ -2135,6 +2137,10 @@ static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
     }
     if (addr == Z63_LENS_RDY_WORD) {
         value = z63_lens_rdy_word(&s->lens, value);     /* pin 41 */
+    }
+    /* Z5 II SD slot 2 card-detect: EXPEED port 3 bit 1 (0x00C), active low (1 = absent). */
+    if (addr == 0x00C) {
+        value |= (1u << 1);
     }
     return value;
 }
@@ -4115,6 +4121,19 @@ static void z63_mcu_link_frame(Z63McuSpiLink *l, unsigned dir)
     key = (uintptr_t)dir << 24 | f[0] << 16 | f[1] << 8 | f[8];
     n = GPOINTER_TO_UINT(g_hash_table_lookup(l->kinds, (void *)key)) + 1;
     g_hash_table_insert(l->kinds, (void *)key, GUINT_TO_POINTER(n));
+    if (dir == 1 && f[0] == 2 && f[8] == 1 && getenv("Z52_DUMP_KEYS")) {
+        char nz[512] = "";
+        size_t pos = 0;
+        for (unsigned i = 4; i < MIN(len, 128u); i++) {
+            if (f[8 + i]) {
+                pos += snprintf(nz + pos, sizeof(nz) - pos, " %#x=%02x", i, f[8 + i]);
+                if (pos >= sizeof(nz) - 16) {
+                    break;
+                }
+            }
+        }
+        error_report("Z52_KEY_REPORT #%u:%s", n, nz);
+    }
     if (n > 4 && n % 256) {
         return;
     }
@@ -4680,6 +4699,9 @@ static void z63_init(MachineState *machine)
     /* The controller that erases and programs it (nikon-z63-nor.h). */
     z63_nor_init(OBJECT(machine), sysmem, &s->nor, &s->snor_data,
                  Z63_SNOR_USER_BASE - Z63_NOR_FLASH_VA, Z63_SNOR_USER_SIZE);
+    if (s->snor_user_file) {
+        s->nor.backing_fd = open(s->snor_user_file, O_RDWR);
+    }
 
     /* A small scratch page around the boot header in case the boot ROM
      * re-reads it from an SRAM alias; harmless if never touched. */

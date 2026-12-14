@@ -46,40 +46,36 @@ typedef struct Z63McuKey {
 } Z63McuKey;
 
 static const Z63McuKey z63_mcu_key_map[] = {
-    /* GPIO, active low */
+    /* GPIO, active low (shared by Z6III and Z5 II) */
     { "half",         0, 6, 1 },            /* PG1  RELEASE_HALF */
     { "full",         0, 6, 13, "half" },   /* PG13 RELEASE_ON */
     { "af-on",        0, 6, 2 },            /* PG2  AF_ON */
-    { "iso",          0, 2, 2 },            /* PC2  ISO */
-    /* expander 0x23 (word 0x200141c4 at power-on) */
-    { "ss-center",    0x23, 0, 0 },
-    { "ss-down",      0x23, 0, 1 },
-    { "ss-right",     0x23, 0, 2 },
-    { "ss-up",        0x23, 0, 3 },
-    { "ss-left",      0x23, 0, 4 },
-    { "play",         0x23, 0, 5 },
-    { "menu",         0x23, 0, 6 },
-    { "i",            0x23, 0, 7 },
-    { "disp",         0x23, 0, 8 },
-    { "release-mode", 0x23, 0, 9 },
-    { "ok",           0x23, 0, 11 },
-    { "left",         0x23, 0, 12 },
-    { "down",         0x23, 0, 13 },
-    { "right",        0x23, 0, 14 },
-    { "up",           0x23, 0, 15 },
-    { "zoom-out",     0x23, 0, 16 },        /* THUMBNAIL */
-    { "zoom-in",      0x23, 0, 17 },        /* ZOOM */
-    { "delete",       0x23, 0, 18 },
-    /* expander 0x22 (word 0x200141c0 at power-on). These names are the
-     * power-on path's; the run-time table at 0x80578be sends bits 9..13 to
-     * key bytes 63, 36, 35, 9, 45, which have not been followed to the
-     * EXPEED's names yet. */
-    { "illuminate",   0x22, 0, 2 },
-    { "movie",        0x22, 0, 3 },         /* movie-record button */
-    { "fn-v",         0x22, 0, 9 },         /* FUNCTION_VPOS */
-    { "fn2",          0x22, 0, 10 },
-    { "fn",           0x22, 0, 11 },
-    { "exp-comp",     0x22, 0, 12 },
+    { "iso",          0xfe, 4, 0 },         /* Z5 II matrix (4,0) -> report 0x15 */
+    /* Z5 II 5x6 GPIOF matrix (expander = 0xFE, port = row 0..4, bit = col 0..5),
+     * verified directly against ex2270_010000.bi family 2 kind 1 reports. */
+    { "play",         0xfe, 0, 0 },         /* report 0x44 */
+    { "i",            0xfe, 0, 1 },         /* report 0x48 */
+    { "disp",         0xfe, 0, 2 },         /* report 0x53 */
+    { "menu",         0xfe, 0, 3 },         /* report 0x43 */
+    { "release-mode", 0xfe, 1, 4 },         /* report 0x33 */
+    { "up",           0xfe, 2, 0 },         /* report 0x24 */
+    { "down",         0xfe, 2, 1 },         /* report 0x25 */
+    { "left",         0xfe, 2, 2 },         /* report 0x23 */
+    { "right",        0xfe, 2, 3 },         /* report 0x22 */
+    { "ok",           0xfe, 2, 4 },         /* report 0x4a */
+    { "delete",       0xfe, 3, 1 },         /* report 0x45 */
+    { "zoom-in",      0xfe, 3, 2 },         /* report 0x4b */
+    { "zoom-out",     0xfe, 3, 3 },         /* report 0x4c */
+    { "exp-comp",     0xfe, 4, 1 },         /* report 0x16 */
+    { "picture-ctrl", 0xfe, 4, 2 },         /* report 0x4d */
+    { "movie",        0xfe, 4, 3 },         /* report 0x09 */
+    { "fn",           0xfe, 4, 4 },         /* report 0x3b */
+    { "fn2",          0xfe, 4, 5 },         /* report 0x3c */
+    { "ss-up",        0xfe, 1, 0 },
+    { "ss-down",      0xfe, 1, 1 },
+    { "ss-left",      0xfe, 1, 2 },
+    { "ss-right",     0xfe, 1, 3 },
+    { "ss-center",    0xfe, 0, 4 },
 };
 
 /* The GPIO inputs that must idle released: the keys above and the 10-pin
@@ -91,7 +87,13 @@ static const uint8_t z63_mcu_key_idle_pins[][2] = {
 
 static void z63_mcukey_drive(Z63Stm32 *m, const Z63McuKey *k, bool down)
 {
-    if (k->expander) {
+    if (k->expander == 0xfe) {
+        if (down) {
+            m->key_matrix[k->port] |= (1u << k->bit);
+        } else {
+            m->key_matrix[k->port] &= ~(1u << k->bit);
+        }
+    } else if (k->expander) {
         z63_stm32_expander_set(m, k->expander, k->bit, down);
     } else {
         z63_stm32_gpio_drive(&m->gpio[k->port], k->bit, !down);

@@ -61,6 +61,7 @@ typedef struct Z63Nor {
     /* The writable part of the flash: SNOR_USER's body. */
     uint8_t **media;
     uint32_t media_offset, media_size;
+    int backing_fd;
     bool wel, busy, program_active;
     uint32_t flags, response, command, cmd_address;
     uint32_t offset, length, received, erase_length;
@@ -136,6 +137,11 @@ static void z63_nor_media_complete(void *opaque)
         m = z63_nor_media(n, n->offset, n->erase_length, "erase");
         if (m) {
             memset(m, 0xff, n->erase_length);
+            if (n->backing_fd >= 0) {
+                ssize_t _r = pwrite(n->backing_fd, m, n->erase_length,
+                                    n->offset - n->media_offset);
+                (void)_r;
+            }
         }
         n->erases++;
         z63_nor_log(n, "erased");
@@ -145,6 +151,11 @@ static void z63_nor_media_complete(void *opaque)
         if (m) {
             for (unsigned i = 0; i < n->length; i++) {
                 m[i] &= n->program[i];
+            }
+            if (n->backing_fd >= 0) {
+                ssize_t _r = pwrite(n->backing_fd, m, n->length,
+                                    n->offset - n->media_offset);
+                (void)_r;
             }
         }
         n->programs++;
@@ -316,6 +327,7 @@ static void z63_nor_init(Object *owner, MemoryRegion *sysmem, Z63Nor *n,
     n->media = media;
     n->media_offset = media_offset;
     n->media_size = media_size;
+    n->backing_fd = -1;
     n->flags = 0x80;
     n->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_nor_command_complete,
                                 n);

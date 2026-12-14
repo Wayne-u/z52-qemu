@@ -160,6 +160,7 @@ struct Z63Stm32 {
     bool flash_ignored_named;           /* the not-programming-mode write */
 
     Z63Stm32Gpio gpio[Z63_STM32_GPIO_PORTS];
+    uint8_t key_matrix[5];              /* Z5 II 5x6 GPIOF key matrix (rows PF2..PF6, cols PF7..PF12) */
     STM32F2XXTimerState tim[4];         /* TIM2..TIM5, QEMU's model */
     STM32F2XXTimerState tim_more[10];   /* TIM1, 8, 9-14, 6, 7 */
     OrIRQState tim_or[2];               /* vectors 25 and 44 are shared */
@@ -699,6 +700,16 @@ static uint16_t z63_stm32_gpio_idr(Z63Stm32Gpio *g)
             level = pull == 1;                      /* pull-up reads 1 */
         }
         v |= level << pin;
+    }
+    /* Z5 II 5x6 key matrix on GPIOF: rows PF2..PF6 (active-low output),
+     * columns PF7..PF12 (active-low input with pull-up). */
+    if (g->port == 5) {
+        for (unsigned row = 0; row < 5; row++) {
+            if (((g->moder >> (2 * (2 + row))) & 3) == 1 &&
+                !(g->odr & (1u << (2 + row)))) {
+                v &= ~((uint16_t)(g->mcu->key_matrix[row] & 0x3f) << 7);
+            }
+        }
     }
     return v;
 }
