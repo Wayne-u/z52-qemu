@@ -661,6 +661,7 @@ struct NikonZ9State {
     uint8_t *raw_pipeline_cache[3];
     unsigned raw_pipeline_width[3], raw_pipeline_height[3], raw_pipeline_stride[3];
     bool raw_pipeline_uv_half[3];
+    uint64_t raw_pipeline_color_hash[3];
     bool engine1543_capture_control_model;
     bool engine1543_video_control_model, engine1543_retained_start_model, engine1543_video_program_known;
     uint64_t engine1543_retained_starts;
@@ -14836,6 +14837,7 @@ static char *get_engine1543_control_state(Object *obj, Error **errp)
     return g_string_free(out, false);
 }
 
+#include "nikon-z52-colorpipe.h"
 #include "nikon-z9-pixels.h"
 static void engine153_deferred_try(NikonZ9State *s);
 #include "nikon-z9-d980.h"

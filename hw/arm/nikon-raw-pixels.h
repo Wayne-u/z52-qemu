@@ -10,7 +10,7 @@
 #define NIKON_RAW_MAX_SAMPLES (UINT64_C(64) * MiB)
 
 typedef struct NikonRawPixels {
-    unsigned width, height, white;
+    unsigned width, height, black, white;
     uint16_t *samples;
     uint8_t *tone;
 } NikonRawPixels;
@@ -24,7 +24,7 @@ static NikonRawPixels *nikon_raw_pixels_new(const uint8_t *samples,
         return NULL;
     }
     NikonRawPixels *p = g_new0(NikonRawPixels, 1);
-    p->width = width; p->height = height; p->white = white;
+    p->width = width; p->height = height; p->black = black; p->white = white;
     p->samples = g_new(uint16_t, (size_t)width * height);
     p->tone = g_malloc(65536);
     for (unsigned i = 0; i < 65536; i++) {

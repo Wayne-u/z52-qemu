@@ -394,18 +394,28 @@ static void raw_pipeline_tick(void *opaque)
             }
         }
     }
+    int cp_mode = z52_colorpipe_mode();
+    int cp_eff = Z52_CP_MODE_OFF;
+    Z52ColorTables cp_tables;
+    uint64_t cp_hash = 0;
+    bool cp_active = (cp_mode != Z52_CP_MODE_OFF) &&
+                     z52_colorpipe_read_tables(&cp_tables, cp_mode, video, &cp_eff, &cp_hash);
     for (unsigned ch = 0; ch < 3; ch++) {
         unsigned w = widths[ch], h = heights[ch], stride = strides[ch];
         bool half = halves[ch];
         size_t ybytes = (size_t)stride * h, uvbytes = ybytes / (half ? 2 : 1);
+        uint64_t want_hash = cp_active ? cp_hash : 0;
         if (!s->raw_pipeline_cache[ch] || s->raw_pipeline_cache_internal[ch]!=internal || s->raw_pipeline_width[ch] != w ||
             s->raw_pipeline_height[ch] != h || s->raw_pipeline_stride[ch] != stride ||
-            s->raw_pipeline_uv_half[ch] != half) {
+            s->raw_pipeline_uv_half[ch] != half || s->raw_pipeline_color_hash[ch] != want_hash) {
             g_free(s->raw_pipeline_cache[ch]);
-            s->raw_pipeline_cache[ch] = nikon_raw_pixels_yuv(pixel_source, w, h, stride, half);
+            s->raw_pipeline_cache[ch] = cp_active
+                ? z52_colorpipe_render_yuv(pixel_source, w, h, stride, half, &cp_tables, cp_eff)
+                : nikon_raw_pixels_yuv(pixel_source, w, h, stride, half);
             s->raw_pipeline_cache_internal[ch]=internal;
             s->raw_pipeline_width[ch] = w; s->raw_pipeline_height[ch] = h;
             s->raw_pipeline_stride[ch] = stride; s->raw_pipeline_uv_half[ch] = half;
+            s->raw_pipeline_color_hash[ch] = want_hash;
         }
         if (!s->raw_pipeline_cache[ch] ||
             address_space_write(&address_space_memory, ys[ch], MEMTXATTRS_UNSPECIFIED,
