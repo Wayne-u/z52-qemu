@@ -2937,6 +2937,8 @@ static void z63_stm32_debug(void *opaque)
 #define Z63_SHUTTER_START       2
 #define Z63_SHUTTER_NAMED       24
 
+/* Both Z6 III and Z5 II (0x08052f88 via inverting reader 0x08036948) use
+ * physical pin levels (PC6, PC7): pos 0 HH, pos 1 LH, pos 2 LL (start), pos 3 HL. */
 static const uint8_t z63_shutter_pins[4] = {
     3, 2, 0, 1,         /* bit 0 PC6, bit 1 PC7: HH LH LL HL */
 };
@@ -2962,7 +2964,9 @@ static void z63_stm32_shutter_tick(void *opaque)
 {
     Z63Stm32 *m = opaque;
     STM32F2XXTimerState *pwm = &m->tim[0];             /* TIM2 */
-    bool run = (m->gpio[0].odr & (1u << 11)) &&         /* PA11 */
+    /* Z6 III powers the shutter motor on PA11; Z5 II uses PD0. */
+    bool run = ((m->gpio[0].odr & (1u << 11)) ||
+                (m->gpio[3].odr & (1u << 0))) &&
                (pwm->tim_cr1 & TIM_CR1_CEN);
     int dir = !run ? 0 :
               (pwm->tim_ccer & 0x001) && pwm->tim_ccr1 && !pwm->tim_ccr3 ? 1 :

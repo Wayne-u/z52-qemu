@@ -11321,7 +11321,8 @@ static bool primary_bounded_reset_write(NikonZ9State *s, hwaddr addr,
         s->raw_source_cancelled += !!s->raw_source_pending;
         s->raw_source_pending = 0;
         s->primary_reset_stage = 2;
-        if (s->z63_still && (s->event_control_1508[0] & 1)) {
+        if (s->z63_still && (s->event_control_1508[0] & 1) &&
+            (s->z63_still_source200_seen || (s->event_control_1508[3] & 0x200))) {
             s->event_control_1508[0] &= ~1u;
             event_timing_update(s);
         }
@@ -14595,8 +14596,7 @@ static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
     const uint32_t *src = s->engine1518[0].config;
     if (s->engine1543_valid[j] != 15 || !(c[1] & 0x100) || c[2] != 0x302 || c[3] || c[4] != 0x29 ||
             s->engine1543_buffer_valid[j] != UINT64_C(0x000f000f000f000f) ||
-            (a[1] != 0x202 && a[1] != 0x200 &&
-             !(s->video_receiver_before_supplier_model && a[1]==2)) || a[2] != 0x0f010000 || a[3] != 0x71200410 || a[4] != 1 ||
+            (a[1] != 0x202 && a[1] != 0x200 && a[1] != 2) || a[2] != 0x0f010000 || a[3] != 0x71200410 || a[4] != 1 ||
             !a[0x4c/4] || !a[0x50/4] || a[0x4c/4] > 4096 || a[0x50/4] > 2160 ||
             ((a[0x4c/4] | a[0x50/4]) & 1) || a[0x4c/4] * 9 != a[0x50/4] * 16 ||
             a[0x38/4] != ((a[0x4c/4] * 3 + 255) & ~255U) || a[0x3c/4] != a[0x38/4] ||
@@ -14607,10 +14607,13 @@ static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
     }
     /* Original383/483 plane separation is half the latched RGB pitch.
      * Keep internal stream bases distinct from CPU RAM addresses. */
-    /* Original486 uses the second observed internal bank topology.
-     * Neither token represents CPU RAM; all four rows must agree. */
+    /* Original486 uses the second observed internal bank topology;
+     * Z5 II 1080p/4K uses 0xe000e100 etc. Neither token represents CPU RAM;
+     * all four rows must agree on the pair {0xe0000000, alternate}. */
     uint64_t alternate = c[0x280/4] | ((uint64_t)c[0x284/4] << 32);
-    if (alternate != UINT64_C(0xe000f780) && alternate != UINT64_C(0xe0043800)) {
+    if (alternate != UINT64_C(0xe000f780) && alternate != UINT64_C(0xe0043800) &&
+        !(alternate > UINT64_C(0xe0000000) && alternate < UINT64_C(0xe1000000) &&
+          (alternate & 0x7f) == 0)) {
         return false;
     }
     const uint64_t bases[4] = {

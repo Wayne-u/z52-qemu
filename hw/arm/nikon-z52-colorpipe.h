@@ -4,8 +4,10 @@
  *
  * Enabled via environment variable Z52_COLOR_PIPE:
  *   - unset / "off" : disabled (0% overhead, stock QEMU sRGB + BT.601 path)
- *   - "log"         : live recording ISP (M1 -> RGB15 -> M2) read from guest DRAM
- *   - "va"          : live View Assist monitoring (M1 -> RGB15 -> Curve A -> VA_MAT_LCD -> VA_CURB_LCD)
+ *   - "auto"        : Photo or Video-SDR -> stock sRGB; Video + N-Log -> live Log
+ *                     (View Assist OFF) or live View Assist (View Assist ON in menu)
+ *   - "log"         : force live recording ISP (M1 -> RGB15 -> M2) in any mode
+ *   - "va"          : force live View Assist (M1 -> RGB15 -> Curve A -> VA_MAT -> VA_CURB)
  *
  * Cache discipline: hashes ~2 KB of live .data color tables (<1 us per tick).
  * Re-renders raw_pipeline_cache[ch] ONLY when resolution/format OR color tables change,
@@ -29,9 +31,18 @@
 #define Z52_PA_RGB15_NLOG   0x0A029C6E84ULL /* 3 x 229 x uint16_t */
 #define Z52_PA_M2_NLOG      0x0A029CB52EULL /* 9 x int16_t (Q9) */
 #define Z52_PA_NODES        0x0A02AD552CULL /* 229 x uint16_t */
-#define Z52_PA_VA_MAT_LCD   0x0A02810BA0ULL /* 24 B (9 x int16_t Q10 at +2) */
-#define Z52_PA_VA_CURB_LCD  0x0A02811938ULL /* 128 B (33 outs + 31 nodes, u16) */
-#define Z52_PA_DISP_VA_BLK  0x0A02F8E154ULL /* +0: disp_state (u32), +4: va_mode (u32, 1=N-Log VA), +8: hdr_flag (u8) */
+#define Z52_PA_VA_MAT_LCD       0x0A02810BA0ULL /* 24 B (9 x int16_t Q10 at +2) */
+#define Z52_PA_VA_CURB_LCD      0x0A02811938ULL /* 128 B (33 outs + 31 nodes, u16) */
+#define Z52_PA_DISP_VA_BLK      0x0A02F8E154ULL /* +0: disp_state (u32), +4: va_mode (u32, 1=N-Log VA), +8: hdr_flag (u8) */
+/* Active Video File Type (item 0x0f06) & per-codec Tone Mode (items 0x0f3d/0x0f3e/0x0f4c/0x0f4d, 2=N-Log) */
+#define Z52_PA_VIDEO_FILE_TYPE  0x0A03EA2360ULL /* u32: 1=H264-8, 2=H265-8, 3=H265-10-MOV, 4=H265-10-MP4, 5=RAW2, 6=N-RAW */
+#define Z52_PA_TONE_H265_MP4    0x0A03EA243CULL /* item 0x0f3d (u32): 0=SDR, 1=HLG, 2=N-Log */
+#define Z52_PA_TONE_H265_MOV    0x0A03EA2440ULL /* item 0x0f3e (u32): 0=SDR, 1=HLG, 2=N-Log */
+#define Z52_PA_TONE_NRAW        0x0A03EA2588ULL /* item 0x0f4c (u32): 0=SDR, 1=HLG, 2=N-Log */
+#define Z52_PA_TONE_RAW2        0x0A03EA258CULL /* item 0x0f4d (u32): 0=SDR, 1=HLG, 2=N-Log */
+#define Z52_PA_VIEW_ASSIST_ITEM 0x0A03EA4F14ULL /* item 0x18c6 (u8): Custom Setting g14 View Assist (0=OFF, 1=ON) */
+
+extern bool z52_lever_video;
 
 typedef struct Z52ColorTables {
     int16_t  m1[9];
@@ -80,21 +91,50 @@ static bool z52_colorpipe_read_tables(Z52ColorTables *t, int mode, bool is_video
     int eff = mode;
 
     if (mode == Z52_CP_MODE_AUTO) {
-        /* Log / View Assist only apply in Video mode; Photo mode stays normal sRGB. */
-        if (!is_video) {
+        /* Log / View Assist only apply in Video mode with N-Log selected;
+         * Photo mode and Video SDR/HLG stay normal sRGB. */
+        if (!is_video && !z52_lever_video) {
             return false;
         }
-        /* Follow Nikon Z5 II's own View Assist driver condition (sub_402D9620):
-         * N-Log View Assist is active iff (disp_state | 1) != 3 && hdr_flag == 0 && va_mode == 1. */
+        uint8_t u32_buf[4];
+        if (address_space_read(&address_space_memory, Z52_PA_VIDEO_FILE_TYPE,
+                               MEMTXATTRS_UNSPECIFIED, u32_buf, sizeof(u32_buf)) != MEMTX_OK) {
+            return false;
+        }
+        uint32_t vft = ldl_le_p(u32_buf);
+        hwaddr tone_pa = 0;
+        switch (vft) {
+        case 3: tone_pa = Z52_PA_TONE_H265_MOV; break;
+        case 4: tone_pa = Z52_PA_TONE_H265_MP4; break;
+        case 5: tone_pa = Z52_PA_TONE_RAW2;     break;
+        case 6: tone_pa = Z52_PA_TONE_NRAW;     break;
+        default:
+            /* 8-bit H.264 / H.265 (SDR only) */
+            return false;
+        }
+        if (address_space_read(&address_space_memory, tone_pa,
+                               MEMTXATTRS_UNSPECIFIED, u32_buf, sizeof(u32_buf)) != MEMTX_OK) {
+            return false;
+        }
+        uint32_t tone_mode = ldl_le_p(u32_buf);
+        if (tone_mode != 2U) {
+            /* SDR (0) or HLG (1) -> keep normal sRGB */
+            return false;
+        }
+        /* Follow Nikon Z5 II's View Assist driver (sub_402D9620) and menu store (g14 item 0x18c6):
+         * N-Log View Assist is active iff (disp_state | 1) != 3 && hdr_flag == 0 && (va_mode == 1 || g14 == 1). */
         uint8_t va_blk[9];
+        uint8_t va_item = 0;
         if (address_space_read(&address_space_memory, Z52_PA_DISP_VA_BLK,
                                MEMTXATTRS_UNSPECIFIED, va_blk, sizeof(va_blk)) != MEMTX_OK) {
             return false;
         }
+        (void)address_space_read(&address_space_memory, Z52_PA_VIEW_ASSIST_ITEM,
+                                 MEMTXATTRS_UNSPECIFIED, &va_item, sizeof(va_item));
         uint32_t disp_state = ldl_le_p(va_blk + 0);
         uint32_t va_mode    = ldl_le_p(va_blk + 4);
         uint8_t  hdr_flag   = va_blk[8];
-        eff = (((disp_state | 1U) != 3U) && hdr_flag == 0U && va_mode == 1U)
+        eff = (((disp_state | 1U) != 3U) && hdr_flag == 0U && (va_mode == 1U || va_item == 1U))
               ? Z52_CP_MODE_VA : Z52_CP_MODE_LOG;
     }
 

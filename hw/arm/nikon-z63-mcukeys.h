@@ -227,8 +227,13 @@ static struct {
 
 #define Z63_MCU_MODE_ADC        0       /* ADC1 */
 #define Z63_MCU_MODE_CHANNEL    1
-#define Z63_MCU_LEVER_EXPANDER  0x23
-#define Z63_MCU_LEVER_BIT       10
+/* Z5 II Photo/Video lever: GPIOF 5x6 key matrix cell (row 3, col 0)
+ * -> st[40] -> family 2 kind 1 report byte 0x57 (0 = photo, 1 = video).
+ * Exported as z52_lever_video so nikon-z52-colorpipe.h can gate auto Log/VA
+ * rendering strictly to Video mode. */
+#define Z52_MCU_LEVER_ROW       3
+#define Z52_MCU_LEVER_COL       0
+bool z52_lever_video;
 #define Z63_MCU_POWER_PORT      2       /* PC5 */
 #define Z63_MCU_POWER_PIN       5
 
@@ -339,8 +344,12 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
             return false;
         }
         if (apply) {
-            z63_stm32_expander_set(m, Z63_MCU_LEVER_EXPANDER,
-                                   Z63_MCU_LEVER_BIT, video);
+            if (video) {
+                m->key_matrix[Z52_MCU_LEVER_ROW] |= (1u << Z52_MCU_LEVER_COL);
+            } else {
+                m->key_matrix[Z52_MCU_LEVER_ROW] &= ~(1u << Z52_MCU_LEVER_COL);
+            }
+            z52_lever_video = video;
         }
         return true;
     }
@@ -458,6 +467,16 @@ static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
         { Q_KEY_CODE_W, "ss-up" }, { Q_KEY_CODE_S, "ss-down" },
         { Q_KEY_CODE_Q, "ss-left" }, { Q_KEY_CODE_E, "ss-right" },
     };
+
+    if (qcode == Q_KEY_CODE_V) {
+        if (down) {
+            m->key_matrix[Z52_MCU_LEVER_ROW] ^= (1u << Z52_MCU_LEVER_COL);
+            bool video = (m->key_matrix[Z52_MCU_LEVER_ROW] >> Z52_MCU_LEVER_COL) & 1;
+            z52_lever_video = video;
+            error_report("Z63_MCUKEYS: lever=%s", video ? "video" : "photo");
+        }
+        return;
+    }
 
     for (size_t i = 0; i < ARRAY_SIZE(map); i++) {
         if (map[i].qcode == qcode) {

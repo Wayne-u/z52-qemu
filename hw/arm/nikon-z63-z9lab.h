@@ -197,6 +197,22 @@ static const char z63_z9lab_default_props[] =
     "engine1542-ram-input-control-model=on;"
     "capture-thumbnail-nv16-model=on;"
     "z63-still-capture=on;"
+    /* Movie live view: ../zr-qemu's video transport/stream/drain models. */
+    "engine1543-video-control-model=on;"
+    "engine1543-retained-start-model=on;"
+    "video-raw-transport-model=on;"
+    "video-backend-drain-model=on;"
+    "video-initial-reset-model=on;"
+    "video-nr-reset-model=on;"
+    "video-peripheral-control-model=on;"
+    "engine151-video-stream-model=on;"
+    "engine152c-stream-receiver-model=on;"
+    "engine152c-stream-copy-model=on;"
+    "video-yuv-output-events-model=on;"
+    "video-source-end-model=on;"
+    "video-primary-boundaries-model=on;"
+    "video-primary-input-boundary-model=on;"
+    "raw-pipeline-151c-completion-model=on;"
     /* Playback: the JPEG cores' decode mode (attachment section). */
     "z63-jpeg-decode=on";
 
