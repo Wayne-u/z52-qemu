@@ -158,6 +158,7 @@ struct Z63Stm32 {
     uint32_t flash_acr, flash_cr, flash_sr, flash_optcr, flash_optcr1;
     unsigned flash_key;
     bool flash_ignored_named;           /* the not-programming-mode write */
+    bool flash_cal_checked;             /* Z5 II Sector 2 debounce fixup */
 
     Z63Stm32Gpio gpio[Z63_STM32_GPIO_PORTS];
     uint8_t key_matrix[5];              /* Z5 II 5x6 GPIOF key matrix (rows PF2..PF6, cols PF7..PF12) */
@@ -227,6 +228,7 @@ struct Z63Stm32 {
         struct {
             uint32_t cr, ndtr, par, m0ar, m1ar, fcr;
             uint32_t cur_m, cur_p, ndtr_init;   /* latched at enable */
+            uint64_t arm_seq;                   /* incremented each CR.EN 0->1 */
             qemu_irq irq;
             bool named;
         } s[8];
@@ -418,10 +420,44 @@ static uint64_t z63_stm32_rcc_read(void *opaque, hwaddr off, unsigned size)
     return v;
 }
 
+static void z63_stm32_flash_cal_fixup(Z63Stm32 *m)
+{
+    uint8_t *fl = memory_region_get_ram_ptr(&m->flash);
+    /* Z5 II ex2270_010000.bi: ldrb.w r1,[r0,#200]; strb.w r1,[r2,#38] at 0x08024346 */
+    static const uint8_t z52_sig[8] = {
+        0x90, 0xf8, 0xc8, 0x10, 0x82, 0xf8, 0x26, 0x10
+    };
+
+    if (!fl || memcmp(fl + 0x24346, z52_sig, sizeof(z52_sig)) != 0) {
+        return;
+    }
+    /* Update packages zero-pad factory calibration Sector 2 (0x08008000).
+     * When the USB-PD/VBUS debounce counts at +0x120/+0x124/+0x178/+0x17c
+     * are 0, BatPd's debounce check (count < 0) is always false and floods
+     * I2C1 0x18/0x69 and SPI4 family 4 kind 10 at ~800 Hz. Seed reasonable
+     * defaults (10 ms poll, 3 ticks) if the entire block is zeroed. */
+    for (unsigned off = 0x8000; off < 0x8200; off++) {
+        if (fl[off] != 0) {
+            return;
+        }
+    }
+    fl[0x8120] = 10; /* PE9 VBUS poll interval (ms) */
+    fl[0x8124] = 3;  /* PE9 VBUS debounce count */
+    fl[0x8178] = 10; /* PC2 PD-attach poll interval (ms) */
+    fl[0x817c] = 3;  /* PC2 PD-attach debounce count */
+    error_report("Z63_STM32: seeded Z5 II Sector 2 USB-PD/VBUS debounce "
+                 "defaults (10 ms, 3 ticks) over zero-padded flash");
+}
+
 static void z63_stm32_rcc_write(void *opaque, hwaddr off, uint64_t value,
                               unsigned size)
 {
     Z63Stm32 *m = opaque;
+
+    if (!m->flash_cal_checked) {
+        m->flash_cal_checked = true;
+        z63_stm32_flash_cal_fixup(m);
+    }
 
     if (size != 4 || !z63_stm32_rcc_valid(off)) {
         z63_stm32_stop("RCC", Z63_STM32_RCC_BASE + off, size, true, value);
@@ -2005,6 +2041,9 @@ static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
                              "named)" : "");
             }
             z63_stm32_dma_kick(sp->mcu);
+        } else if (off == Z63_SPI_CR2 && (value & 0x03) &&
+                   (sp->r[Z63_SPI_CR1 / 4] & 0x40)) {
+            z63_stm32_dma_kick(sp->mcu);
         }
         z63_stm32_spi_tx_dma(sp);
         z63_stm32_spi_irq_update(sp);
@@ -2215,6 +2254,59 @@ static bool z63_stm32_dma_rx(Z63Stm32 *m, uint32_t par, uint32_t value)
     return z63_stm32_dma_serve(m, par, false, &value);
 }
 
+/* Snapshot `len` bytes from an armed 8-bit TX DMA stream without advancing
+ * ndtr yet; returns its arm_seq so z63_stm32_dma_finish_tx() only completes
+ * the same transfer (never clobbering a stream the M4 re-armed mid-frame). */
+static bool z63_stm32_dma_peek_tx(Z63Stm32 *m, uint32_t par, uint8_t *buf,
+                                  uint32_t len, uint64_t *seq_out)
+{
+    AddressSpace *as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
+
+    for (unsigned c = 0; c < 2; c++) {
+        for (unsigned n = 0; n < 8; n++) {
+            uint32_t cr = m->dma[c].s[n].cr;
+
+            if ((cr & 1) && m->dma[c].s[n].par == par &&
+                ((cr >> 6) & 3) == 1 && m->dma[c].s[n].ndtr == len &&
+                ((cr >> 11) & 3) == 0 && ((cr >> 13) & 3) == 0) {
+                address_space_read(as, m->dma[c].s[n].cur_m,
+                                   MEMTXATTRS_UNSPECIFIED, buf, len);
+                *seq_out = m->dma[c].s[n].arm_seq;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void z63_stm32_dma_finish_tx(Z63Stm32 *m, uint32_t par, uint64_t seq)
+{
+    for (unsigned c = 0; c < 2; c++) {
+        for (unsigned n = 0; n < 8; n++) {
+            Z63Stm32Dma *d = &m->dma[c];
+            uint32_t cr = d->s[n].cr;
+
+            if ((cr & 1) && d->s[n].par == par && ((cr >> 6) & 3) == 1 &&
+                d->s[n].arm_seq == seq) {
+                if (cr & (1u << 10)) {
+                    d->s[n].cur_m += d->s[n].ndtr;
+                }
+                d->s[n].ndtr = 0;
+                d->isr[n >> 2] |= (1u << 5 | 1u << 4) << z63_stm32_dma_shift(n);
+                if (cr & (1u << 8)) {
+                    d->s[n].ndtr = d->s[n].ndtr_init;
+                    d->s[n].cur_m = d->s[n].m0ar;
+                    d->s[n].cur_p = d->s[n].par;
+                } else {
+                    d->s[n].cr &= ~1u;
+                }
+                z63_stm32_dma_irq(d, n);
+                return;
+            }
+        }
+    }
+}
+
 /* Items still to move on the stream armed on this register (0 = none). */
 static uint32_t z63_stm32_dma_left(Z63Stm32 *m, uint32_t par, bool to_periph)
 {
@@ -2313,6 +2405,7 @@ static void z63_stm32_dma_write(void *opaque, hwaddr off, uint64_t value,
             d->s[n].cur_m = (value & (1u << 19)) ? d->s[n].m1ar : d->s[n].m0ar;
             d->s[n].cur_p = d->s[n].par;
             d->s[n].ndtr_init = d->s[n].ndtr;
+            d->s[n].arm_seq++;
             if (dir == 2) {
                 z63_stm32_dma_m2m(d, n);
             } else if (!d->s[n].named) {

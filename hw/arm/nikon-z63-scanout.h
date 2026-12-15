@@ -727,11 +727,18 @@ static void z63_scanout_update(void *opaque)
         }
         g_free(s->refused);
         s->refused = NULL;
-        s->frames_fetched++;
-        memcpy(surface_data(surf), dst, (size_t)w * h * 4);
+        {
+            size_t bytes = (size_t)w * h * 4;
+            bool changed = (s->frames_fetched == 0) ||
+                           memcmp(surface_data(surf), dst, bytes) != 0;
+            s->frames_fetched++;
+            if (changed) {
+                memcpy(surface_data(surf), dst, bytes);
+                dpy_gfx_update_full(s->con);
+            }
+        }
         z63_scanout_dump(s, dst, w, h);
         z63_scanout_live(s, dst, w, h);
-        dpy_gfx_update_full(s->con);
     }
 }
 

@@ -370,6 +370,20 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
     return false;
 }
 
+/* Minimum virtual-time key hold for GUI keyboard taps so quick taps
+ * (40-80 ms) always clear the MCU's ~70-90 ms GPIOF matrix debounce. */
+#define Z63_KBD_MIN_HOLD_NS     (130 * SCALE_MS)
+
+static struct {
+    QEMUTimer *timer;
+    Z63Stm32 *mcu;
+    void (*on_release)(void *opaque);
+    void *on_release_opaque;
+    bool held[ARRAY_SIZE(z63_mcu_key_map)];
+    int64_t press_ns[ARRAY_SIZE(z63_mcu_key_map)];
+    int64_t release_due[ARRAY_SIZE(z63_mcu_key_map)];
+} z63_kbd_state;
+
 /* Hold exactly the named keys (':'-separated; empty releases all), and set
  * the controls named as NAME=VALUE. */
 static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
@@ -410,6 +424,8 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
         error_report("Z63_MCUKEYS: controls: %s", list);
         return true;
     }
+    memset(z63_kbd_state.held, 0, sizeof(z63_kbd_state.held));
+    memset(z63_kbd_state.release_due, 0, sizeof(z63_kbd_state.release_due));
     for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
         z63_mcukey_drive(m, &z63_mcu_key_map[i], held[i]);
     }
@@ -450,8 +466,62 @@ static uint16_t z63_mcukeys_contacts(Z63Stm32 *m)
            (((closed >> 13) & 1) << Z63_RELEASE_FULL_BIT);
 }
 
+static void z63_kbd_rearm_release(void)
+{
+    int64_t earliest = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+        int64_t due = z63_kbd_state.release_due[i];
+        if (due && (!earliest || due < earliest)) {
+            earliest = due;
+        }
+    }
+    if (earliest && z63_kbd_state.timer) {
+        timer_mod(z63_kbd_state.timer, earliest);
+    }
+}
+
+static void z63_kbd_release_key(Z63Stm32 *m, size_t idx)
+{
+    const Z63McuKey *k = &z63_mcu_key_map[idx];
+
+    z63_mcukey_drive(m, k, false);
+    if (k->also) {
+        const Z63McuKey *also = z63_mcukey_find(k->also);
+        if (also) {
+            size_t aidx = also - z63_mcu_key_map;
+            if (!z63_kbd_state.held[aidx] && !z63_kbd_state.release_due[aidx]) {
+                z63_mcukey_drive(m, also, false);
+            }
+        }
+    }
+}
+
+static void z63_kbd_release_tick(void *opaque)
+{
+    Z63Stm32 *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool released = false;
+
+    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+        if (z63_kbd_state.release_due[i] && z63_kbd_state.release_due[i] <= now) {
+            z63_kbd_state.release_due[i] = 0;
+            if (!z63_kbd_state.held[i]) {
+                z63_kbd_release_key(m, i);
+                released = true;
+            }
+        }
+    }
+    if (released && z63_kbd_state.on_release) {
+        z63_kbd_state.on_release(z63_kbd_state.on_release_opaque);
+    }
+    z63_kbd_rearm_release();
+}
+
 /* The display window's keyboard. */
-static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
+static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down,
+                            void (*on_release)(void *opaque),
+                            void *on_release_opaque)
 {
     static const struct { int qcode; const char *name; } map[] = {
         { Q_KEY_CODE_UP, "up" }, { Q_KEY_CODE_DOWN, "down" },
@@ -468,6 +538,10 @@ static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
         { Q_KEY_CODE_Q, "ss-left" }, { Q_KEY_CODE_E, "ss-right" },
     };
 
+    z63_kbd_state.mcu = m;
+    z63_kbd_state.on_release = on_release;
+    z63_kbd_state.on_release_opaque = on_release_opaque;
+
     if (qcode == Q_KEY_CODE_V) {
         if (down) {
             m->key_matrix[Z52_MCU_LEVER_ROW] ^= (1u << Z52_MCU_LEVER_COL);
@@ -481,10 +555,35 @@ static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
     for (size_t i = 0; i < ARRAY_SIZE(map); i++) {
         if (map[i].qcode == qcode) {
             const Z63McuKey *k = z63_mcukey_find(map[i].name);
+            size_t idx = k - z63_mcu_key_map;
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-            z63_mcukey_drive(m, k, down);
-            if (k->also) {
-                z63_mcukey_drive(m, z63_mcukey_find(k->also), down);
+            if (down) {
+                if (!z63_kbd_state.held[idx]) {
+                    z63_kbd_state.held[idx] = true;
+                    z63_kbd_state.press_ns[idx] = now;
+                    z63_kbd_state.release_due[idx] = 0;
+                    z63_mcukey_drive(m, k, true);
+                    if (k->also) {
+                        z63_mcukey_drive(m, z63_mcukey_find(k->also), true);
+                    }
+                }
+            } else {
+                int64_t elapsed = now - z63_kbd_state.press_ns[idx];
+                z63_kbd_state.held[idx] = false;
+                if (elapsed >= Z63_KBD_MIN_HOLD_NS) {
+                    z63_kbd_state.release_due[idx] = 0;
+                    z63_kbd_release_key(m, idx);
+                } else {
+                    if (!z63_kbd_state.timer) {
+                        z63_kbd_state.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                                           z63_kbd_release_tick,
+                                                           m);
+                    }
+                    z63_kbd_state.release_due[idx] =
+                        z63_kbd_state.press_ns[idx] + Z63_KBD_MIN_HOLD_NS;
+                    z63_kbd_rearm_release();
+                }
             }
             return;
         }

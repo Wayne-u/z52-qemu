@@ -198,9 +198,17 @@ static int64_t stm32f2xx_timer_cc_min_ns(STM32F2XXTimerState *s)
         tim10_min_ns = v >= STM32F2XX_CC_MIN_NS ? (int64_t)v
                                                 : Z63_TIM10_DEFAULT_CC_MIN_NS;
     }
-    g_autofree char *path = object_get_canonical_path(OBJECT(s));
-    if (path && g_str_has_suffix(path, "/z63-mcu-tim10")) {
+    static STM32F2XXTimerState *tim10_obj;
+
+    if (s == tim10_obj) {
         return tim10_min_ns;
+    }
+    if (!tim10_obj) {
+        g_autofree char *path = object_get_canonical_path(OBJECT(s));
+        if (path && g_str_has_suffix(path, "/z63-mcu-tim10")) {
+            tim10_obj = s;
+            return tim10_min_ns;
+        }
     }
     return global_min_ns;
 }

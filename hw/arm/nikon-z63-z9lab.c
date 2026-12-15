@@ -48,6 +48,16 @@
 #include "target/arm/arm-powerctl.h"
 #include "nikon-raw-pixels.h"
 
+static bool z52_z9lab_verbose(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("Z52_Z9LAB_VERBOSE");
+        v = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 #define TYPE_NIKON_Z9_LAB "nikon-z63-z9lab"
 #define Z9_NAND_MAIN 2048u
 #define Z9_NAND_SPARE 64u
@@ -6642,11 +6652,13 @@ static bool event_commit_1508(NikonZ9State *s, hwaddr addr, uint64_t value,
                 s->event_secondary_commit_requests++;
                 event_secondary_timing_update(s);
             }
-            fprintf(stderr, "Z9_1508_CONFIG ch=%u words=", ch);
-            for (unsigned word = 0; word < (ch == 2 ? 13 : 8); word++) {
-                fprintf(stderr, "%s%08x", word ? "," : "", s->event_active_1508[ch][word]);
+            if (z52_z9lab_verbose()) {
+                fprintf(stderr, "Z9_1508_CONFIG ch=%u words=", ch);
+                for (unsigned word = 0; word < (ch == 2 ? 13 : 8); word++) {
+                    fprintf(stderr, "%s%08x", word ? "," : "", s->event_active_1508[ch][word]);
+                }
+                fprintf(stderr, " (configuration strobe; no output/event producer)\n");
             }
-            fprintf(stderr, " (configuration strobe; no output/event producer)\n");
             return true;
         }
     }
@@ -10281,11 +10293,13 @@ static bool engine1524_mvd_process(NikonZ9State *s)
     s->engine1524_result_bytes += result_view_bytes;
     s->engine1524_status |= 1;
     s->engine1524_completion_events++;
-    fprintf(stderr, "Z9_1524_MVD frame=%" PRIu64 " source=%" PRIx64
-            " bytes=%zu destination=%" PRIx64 " records=%zu vectors=%u"
-            " mean_abs_error=%" PRIu64 " status=1; functional Bayer luma model\n",
-            s->engine1524_processed_jobs, source, luma_bytes, destination,
-            result_view_bytes / 16, vectors, absolute_error / (columns * rows));
+    if (z52_z9lab_verbose()) {
+        fprintf(stderr, "Z9_1524_MVD frame=%" PRIu64 " source=%" PRIx64
+                " bytes=%zu destination=%" PRIx64 " records=%zu vectors=%u"
+                " mean_abs_error=%" PRIu64 " status=1; functional Bayer luma model\n",
+                s->engine1524_processed_jobs, source, luma_bytes, destination,
+                result_view_bytes / 16, vectors, absolute_error / (columns * rows));
+    }
     engine1524_irq_update(s);
     return true;
 }
@@ -11755,12 +11769,14 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
     } else {
         return false;
     }
-    fprintf(stderr, "Z9_150C_STOP cpu=%d pc=%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
-            " requested=%x stopped=%x pending=%x active=%x; no pixel work\n",
-            current_cpu ? current_cpu->cpu_index : -1,
-            current_cpu ? ARM_CPU(current_cpu)->env.pc : 0,
-            addr, value, s->engine150c_stop_requested, s->engine150c_stop_done,
-            s->engine150c_stop_pending, s->engine150c_active);
+    if (z52_z9lab_verbose()) {
+        fprintf(stderr, "Z9_150C_STOP cpu=%d pc=%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
+                " requested=%x stopped=%x pending=%x active=%x; no pixel work\n",
+                current_cpu ? current_cpu->cpu_index : -1,
+                current_cpu ? ARM_CPU(current_cpu)->env.pc : 0,
+                addr, value, s->engine150c_stop_requested, s->engine150c_stop_done,
+                s->engine150c_stop_pending, s->engine150c_active);
+    }
     return true;
 invalid:
     if (addr==0x150c000c && s->video_forced_stop_model && (value&0xc000)) {
@@ -11882,10 +11898,12 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
      * engines is a functional no-op: retain configuration, active/stop state,
      * counters and IRQs. Zero standalone commits at +64 remain unsupported. */
     if (size == 4 && addr == 0x150c0008 && value == 0) {
-        fprintf(stderr, "Z9_150C_EMPTY_ENABLE cpu=%d pc=%" PRIx64
-                " addr=%" HWADDR_PRIx "; no state/data/event change\n",
-                current_cpu ? current_cpu->cpu_index : -1,
-                current_cpu ? ARM_CPU(current_cpu)->env.pc : 0, addr);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_150C_EMPTY_ENABLE cpu=%d pc=%" PRIx64
+                    " addr=%" HWADDR_PRIx "; no state/data/event change\n",
+                    current_cpu ? current_cpu->cpu_index : -1,
+                    current_cpu ? ARM_CPU(current_cpu)->env.pc : 0, addr);
+        }
         return true;
     }
     uint32_t retired=primary_masked_capture_end_restart(s,value);
@@ -19780,7 +19798,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         s->primary194_submits++;
         s->engine150c_configured |= 0x40;
         s->engine_150c_init[0x60 / 4] = value;
-        fprintf(stderr, "Z9_PRIMARY194_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n", s->primary194_submits);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_PRIMARY194_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n", s->primary194_submits);
+        }
         return;
     }
     /* Original40cad8fc maps selector10 to19b,20 to19c and tail-calls
@@ -19816,8 +19836,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         s->primary19d_submits++;
         s->engine150c_configured |= 1;
         s->engine_150c_init[0x60 / 4] = 1;
-        fprintf(stderr, "Z9_PRIMARY19D_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n",
-                s->primary19d_submits);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_PRIMARY19D_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n",
+                    s->primary19d_submits);
+        }
         return;
     }
     uint32_t *engine_init = engine_init_word(s, addr, size);
@@ -19929,7 +19951,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         } else {
             s->setup1524_control48 = value;
         }
-        fprintf(stderr, "Z9_1524_INIT addr=%" HWADDR_PRIx " value=%x\n", addr, (uint32_t)value);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_1524_INIT addr=%" HWADDR_PRIx " value=%x\n", addr, (uint32_t)value);
+        }
         return;
     }
     if (s->bootstrap_fixtures && addr == 0x15240000) {
@@ -19947,8 +19971,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         if (!value) {
             s->setup1524_control_pulses++;
         }
-        fprintf(stderr, "Z9_1524_CONTROL value=%x pairs=%" PRIu64 "; no pixels/IRQ\n",
-                (uint32_t)value, s->setup1524_control_pulses);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_1524_CONTROL value=%x pairs=%" PRIu64 "; no pixels/IRQ\n",
+                    (uint32_t)value, s->setup1524_control_pulses);
+        }
         return;
     }
     if (s->bootstrap_fixtures && s->engine1524_control_model && addr == 0x15240004) {
@@ -19974,10 +20000,12 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
             unknown_access(s, addr, value, size, true);
             return;
         }
-        fprintf(stderr, "Z9_1524_ENABLE value=%u starts=%" PRIu64
-                "; %s\n", (unsigned)value, s->engine1524_starts,
-                s->engine1524_mvd_model ? "functional MVD input/result model" :
-                "no input/pixels/IRQ");
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_1524_ENABLE value=%u starts=%" PRIu64
+                    "; %s\n", (unsigned)value, s->engine1524_starts,
+                    s->engine1524_mvd_model ? "functional MVD input/result model" :
+                    "no input/pixels/IRQ");
+        }
         return;
     }
     if (s->bootstrap_fixtures && s->primary194_config_model &&
@@ -19992,8 +20020,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         s->primary194_valid[off / 4] = true;
         s->primary194_writes++;
         s->engine150c_configured &= ~0x40u;
-        fprintf(stderr, "Z9_PRIMARY194_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
-                addr, (uint32_t)value);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_PRIMARY194_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
+                    addr, (uint32_t)value);
+        }
         return;
     }
     if (s->bootstrap_fixtures && s->primary19bc_config_model) {
@@ -20036,8 +20066,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
             s->primary19d_config_valid |= UINT64_C(1) << i;
             s->engine150c_configured &= ~1u;
             s->primary19d_config_writes++;
-            fprintf(stderr, "Z9_PRIMARY19D_PARAMETER addr=%" HWADDR_PRIx
-                    " value=%x; retained only\n", addr, (uint32_t)value);
+            if (z52_z9lab_verbose()) {
+                fprintf(stderr, "Z9_PRIMARY19D_PARAMETER addr=%" HWADDR_PRIx
+                        " value=%x; retained only\n", addr, (uint32_t)value);
+            }
             return;
         }
         unknown_access(s, addr, value, size, true);
@@ -20064,8 +20096,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
             if (s->engine1524_mvd_model && addr == 0x15240020) {
                 engine1524_irq_update(s);
             }
-            fprintf(stderr, "Z9_1524_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
-                    addr, (uint32_t)value);
+            if (z52_z9lab_verbose()) {
+                fprintf(stderr, "Z9_1524_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
+                        addr, (uint32_t)value);
+            }
             return;
         }
         unknown_access(s, addr, value, size, true);
@@ -20267,8 +20301,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
             s->event_front_boundary_pending = true;
             event_front_boundary_update(s);
         }
-        fprintf(stderr, "Z9_1508_FRONT request=%" PRIu64
-                " bank=%u configuration snapshot (no frame/pixel event)\n", count, bank);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_1508_FRONT request=%" PRIu64
+                    " bank=%u configuration snapshot (no frame/pixel event)\n", count, bank);
+        }
         return;
     }
     if (s->bootstrap_fixtures && s->event1508_command_model &&
@@ -20308,8 +20344,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
                 event_front_boundary_update(s);
             }
         }
-        fprintf(stderr, "Z9_1508_GROUP group=%u bitmap=%x (unmodeled output)\n",
-                group, s->event_group_1508[group]);
+        if (z52_z9lab_verbose()) {
+            fprintf(stderr, "Z9_1508_GROUP group=%u bitmap=%x (unmodeled output)\n",
+                    group, s->event_group_1508[group]);
+        }
         return; /* observed 40c2c764/784 group strobe; not a completion */
     }
     /* 40c2b734 / 40c2b778: paired requests with readable state. Bit-map
@@ -20339,8 +20377,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
                     s->z63_still_source200_seen = true;
                 }
             }
-            fprintf(stderr, "Z9_1508_CONTROL group=%u state=%x (no output producer)\n",
-                    group, s->event_control_1508[group]);
+            if (z52_z9lab_verbose()) {
+                fprintf(stderr, "Z9_1508_CONTROL group=%u state=%x (no output producer)\n",
+                        group, s->event_control_1508[group]);
+            }
             event_timing_update(s);
             event_secondary_timing_update(s);
             if (s->event_front_boundary_pending &&

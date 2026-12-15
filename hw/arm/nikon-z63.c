@@ -4005,6 +4005,11 @@ static void z63_machine_reset(MachineState *machine, ResetType type)
 /* Machine init                                                        */
 /* ------------------------------------------------------------------ */
 
+static void z63_kbd_release_cb(void *opaque)
+{
+    z63_release_contacts(opaque);
+}
+
 /* The display window's keyboard, as camera buttons (nikon-z63-mcu.h). */
 static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
 {
@@ -4017,7 +4022,7 @@ static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
     key = evt->u.key.data;
     if (s->real_mcu_built) {
         z63_mcukeys_kbd(&s->real_mcu, qemu_input_key_value_to_qcode(key->key),
-                        key->down);
+                        key->down, z63_kbd_release_cb, s);
         z63_release_contacts(s);
         return;
     }
@@ -4065,6 +4070,12 @@ typedef struct Z63McuSpiLink {
     /* The current 128-word frame each way, for z63_mcu_link_frame(). */
     uint8_t frame[2][256];
     unsigned at;                    /* words of the current frame so far */
+    /* Atomic TX frame snapshot (SPI4 -> serial 1): prevents an MTTCG timeout
+     * re-arm on the M4 mid-frame (while EXPEED refills its 64-word SIO FIFO)
+     * from tearing a 256-byte frame in half and leaving DMA ndtr desynced. */
+    uint8_t tx_snap[256];
+    bool tx_snap_valid;
+    uint64_t tx_snap_seq;
     GHashTable *kinds;              /* (dir, family, route, kind) -> count */
     bool f1r3_seen;                 /* the real 0x0A frame has been seen */
 } Z63McuSpiLink;
@@ -4231,23 +4242,36 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
         Z63McuSpiXfer x = { .tx = 0, .rx = 0 };
         uint32_t v = 0;
 
-        unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, true);
+        unsigned tx_items = z63_stm32_dma_item_bytes(l->mcu, par, true);
+        unsigned rx_items = z63_stm32_dma_item_bytes(l->mcu, par, false);
 
         /* The EXPEED's instance is the side whose queued words clock the
          * wire (z63_sio_clock moves nothing without one), so ask it first.
-         * Taking the MCU's bytes from its stream before that dropped them
-         * whenever the instance's 64-word FIFO ran dry mid-frame -- the
-         * EXPEED then read the MCU's 128-word frame from wherever the
-         * stream had got to, misaligned, and threw it away. */
+         * Also require an active TX snapshot or at least one armed MCU DMA
+         * stream so MTTCG never clocks an idle/re-arming SPI peripheral. */
         if (!pio->active || !pio->tx_queued ||
-            pio->rx_queued >= Z63_SIO_FIFO) {
+            pio->rx_queued >= Z63_SIO_FIFO ||
+            (!l->tx_snap_valid && !tx_items && !rx_items)) {
             break;
         }
-        if (items) {
+        /* For 8-bit 256-byte MCU->EXPEED TX frames (SPI4), snapshot the whole
+         * frame atomically at word 0 so an M4 timeout abort/re-arm between
+         * EXPEED's 64-word FIFO refills cannot tear the frame in half. */
+        if (!l->tx_snap_valid && l->at == 0 && tx_items == 1 &&
+            z63_stm32_dma_left(l->mcu, par, true) == 256) {
+            if (z63_stm32_dma_peek_tx(l->mcu, par, l->tx_snap, 256,
+                                      &l->tx_snap_seq)) {
+                l->tx_snap_valid = true;
+            }
+        }
+        if (l->tx_snap_valid) {
+            x.tx = l->tx_snap[2 * l->at] |
+                   ((uint16_t)l->tx_snap[2 * l->at + 1] << 8);
+        } else if (tx_items) {
             if (!z63_stm32_dma_tx(l->mcu, par, &v)) {
                 break;
             }
-            if (items == 1) {
+            if (tx_items == 1) {
                 /* An 8-bit stream: this side's word is two frames, low
                  * byte first (SPI1 runs LSBFIRST). */
                 uint32_t hi = 0;
@@ -4262,16 +4286,20 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
         if (!z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x)) {
             break;                  /* checked above; cannot happen */
         }
+        bool snap_done = l->tx_snap_valid && (l->at + 1 == 128);
         z63_mcu_link_note(l, x.tx, x.rx);
-        items = z63_stm32_dma_item_bytes(l->mcu, par, false);
-        if (items == 1) {
+        if (snap_done) {
+            l->tx_snap_valid = false;
+            z63_stm32_dma_finish_tx(l->mcu, par, l->tx_snap_seq);
+        }
+        if (rx_items == 1) {
             /* One 16-bit word is two byte-sized frames on the way in; the
              * firmware armed 256 items for a 128-word frame, which is how
              * that shows. Feeding it one item per word halved every frame
              * and left the MCU unable to validate anything. */
             z63_stm32_dma_rx(l->mcu, par, x.rx & 0xff);
             z63_stm32_dma_rx(l->mcu, par, (x.rx >> 8) & 0xff);
-        } else if (items) {
+        } else if (rx_items) {
             z63_stm32_dma_rx(l->mcu, par, x.rx);
         }
     }
