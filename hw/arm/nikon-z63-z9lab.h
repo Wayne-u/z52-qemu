@@ -213,6 +213,14 @@ static const char z63_z9lab_default_props[] =
     "video-primary-boundaries-model=on;"
     "video-primary-input-boundary-model=on;"
     "raw-pipeline-151c-completion-model=on;"
+    /* N-RAW / OpenGate secondary ISP1 + sensor-to-ISP1 video live view. */
+    "video-secondary-isp-model=on;"
+    "video-secondary-sensor-model=on;"
+    "video-secondary-parallel-model=on;"
+    "video-secondary-source-end-model=on;"
+    "video-raw-queued-input-model=on;"
+    "video-raw-packet-ring-model=on;"
+    "video-raw-receiver-banks-model=on;"
     /* Playback: the JPEG cores' decode mode (attachment section). */
     "z63-jpeg-decode=on";
 

@@ -20,3 +20,5 @@ GTAGS
 *.swp
 *.patch
 *.gcov
+/firmware/
+/run_z52/

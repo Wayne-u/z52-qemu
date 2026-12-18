@@ -13817,8 +13817,8 @@ static bool engine151_video_ready(NikonZ9State *s, unsigned i)
     const uint32_t *supplier = s->engine1542_config[1];
     uint32_t width = supplier[0x4c/4], height = supplier[0x50/4];
     uint32_t geometry = width | (height << 16);
-    return width && height && width <= 4096 && height <= 2160 &&
-        !((width | height) & 1) && width * 9 == height * 16 &&
+    return width && height && width <= 6144 && height <= 4096 &&
+        !((width | height) & 1) && width >= height && width <= height * 3 &&
         supplier[0x38/4] == ((width * 3 + 255) & ~255U) &&
         supplier[0x3c/4] == supplier[0x38/4] &&
         src[0xb0/4] == width * 3 && src[0xb4/4] == src[0xb0/4] &&
@@ -13851,8 +13851,8 @@ static bool video_secondary_isp_ready(NikonZ9State *s)
     return s->video_secondary_isp_model && s->engine151_video_stream_model &&
         s->video_raw_transport_model && s->engine151_active[1] &&
         engine151_running_ready(s,1) && s->engine1543_active[1] && !s->engine1543_held[1] &&
-        width && height && width<=4096 && height<=2160 && !((width|height)&1) &&
-        width*9==height*16 && pitch==((width*3+255)&~255u) && a[0x3c/4]==pitch &&
+        width && height && width<=6144 && height<=4096 && !((width|height)&1) &&
+        width >= height && width <= height * 3 && pitch==((width*3+255)&~255u) && a[0x3c/4]==pitch &&
         c[0x200/4]==1 && c[0x204/4]==1 && !c[0x214/4] && c[0x218/4]==1 &&
         c[0x21c/4]==5 && c[0x220/4]==2 &&
         c[0x400/4]==(width|(height<<16)) && c[0x450/4]==c[0x400/4] &&
@@ -14612,14 +14612,19 @@ static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
     const uint32_t *c = s->engine1542_config[11];
     const uint32_t *a = s->engine1542_config[1];
     const uint32_t *src = s->engine1518[0].config;
+    const uint32_t *src2 = s->engine1518[2].config;
+    bool src0_ok = src[0xbc/4] == 1 && src[0xc0/4] == 1 &&
+                   src[0xb0/4] == a[0x4c/4] * 3 && src[0xb4/4] == src[0xb0/4];
+    bool src2_ok = s->video_secondary_isp_model &&
+                   src2[0xbc/4] == 1 && src2[0xc0/4] == 1 &&
+                   src2[0xb0/4] == a[0x38/4] && src2[0xb4/4] == a[0x38/4];
     if (s->engine1543_valid[j] != 15 || !(c[1] & 0x100) || c[2] != 0x302 || c[3] || c[4] != 0x29 ||
             s->engine1543_buffer_valid[j] != UINT64_C(0x000f000f000f000f) ||
             (a[1] != 0x202 && a[1] != 0x200 && a[1] != 2) || a[2] != 0x0f010000 || a[3] != 0x71200410 || a[4] != 1 ||
-            !a[0x4c/4] || !a[0x50/4] || a[0x4c/4] > 4096 || a[0x50/4] > 2160 ||
-            ((a[0x4c/4] | a[0x50/4]) & 1) || a[0x4c/4] * 9 != a[0x50/4] * 16 ||
+            !a[0x4c/4] || !a[0x50/4] || a[0x4c/4] > 6144 || a[0x50/4] > 4096 ||
+            ((a[0x4c/4] | a[0x50/4]) & 1) || a[0x4c/4] < a[0x50/4] || a[0x4c/4] > a[0x50/4] * 3 ||
             a[0x38/4] != ((a[0x4c/4] * 3 + 255) & ~255U) || a[0x3c/4] != a[0x38/4] ||
-            src[0xbc/4] != 1 || src[0xc0/4] != 1 ||
-            src[0xb0/4] != a[0x4c/4] * 3 || src[0xb4/4] != src[0xb0/4] ||
+            (!src0_ok && !src2_ok) ||
             s->capture_nv16_requested || s->engine1542_pending[11] || s->engine1542_pending[1]) {
         return false;
     }
